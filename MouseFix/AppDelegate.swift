@@ -14,10 +14,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let fastPermissionPollInterval: TimeInterval = 2.0
     private let slowPermissionPollInterval: TimeInterval = 20.0
 
+    private let defaultDoubleBackDelay: TimeInterval = 0.35
+    private let doubleBackDelayDefaultsKey = "double_back_delay_seconds"
+    private var doubleBackDelayMenuItems: [NSMenuItem: TimeInterval] = [:]
+
+    private struct DoubleBackDelayOption {
+        let title: String
+        let seconds: TimeInterval
+    }
+
+    private let doubleBackDelayOptions: [DoubleBackDelayOption] = [
+        .init(title: "200 ms", seconds: 0.20),
+        .init(title: "300 ms", seconds: 0.30),
+        .init(title: "350 ms", seconds: 0.35),
+        .init(title: "450 ms", seconds: 0.45),
+        .init(title: "600 ms", seconds: 0.60),
+    ]
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
         setupStatusBar()
+        applyConfiguredDoubleBackDelay(persist: false)
 
         // Avoid presenting prompts during initial AppKit layout pass.
         DispatchQueue.main.async { [weak self] in
@@ -131,6 +149,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(statusLabelItem)
 
         menu.addItem(.separator())
+        let doubleClickDelayItem = NSMenuItem(title: "Back Double-click Delay", action: nil, keyEquivalent: "")
+        let delaySubmenu = NSMenu(title: "Back Double-click Delay")
+        doubleBackDelayMenuItems.removeAll()
+        for option in doubleBackDelayOptions {
+            let item = NSMenuItem(title: option.title, action: #selector(selectDoubleBackDelayAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: option.seconds)
+            delaySubmenu.addItem(item)
+            doubleBackDelayMenuItems[item] = option.seconds
+        }
+        menu.setSubmenu(delaySubmenu, for: doubleClickDelayItem)
+        menu.addItem(doubleClickDelayItem)
+
+        menu.addItem(.separator())
 
         let openSettingsItem = NSMenuItem(title: "Open Accessibility Settings", action: #selector(openAccessibilitySettingsAction), keyEquivalent: ",")
         openSettingsItem.target = self
@@ -150,14 +182,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         updateStatusLabel()
     }
-
+    
     private func updateStatusLabel() {
         guard let statusLabelItem else { return }
 
         if !isAccessibilityTrusted {
             statusLabelItem.title = "Status: Waiting for Accessibility permission"
         } else if remapper.isRunning {
-            statusLabelItem.title = "Status: Active (Btn 4 = Back, Btn 5 = Forward)"
+            statusLabelItem.title = "Status: Active (Btn 4 = Back, Btn 5 = Forward, Back x2 = Mission Control)"
         } else {
             statusLabelItem.title = "Status: Event tap not running"
         }
@@ -172,6 +204,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         restartPermissionPolling(interval: trusted ? slowPermissionPollInterval : fastPermissionPollInterval)
     }
 
+    @objc private func selectDoubleBackDelayAction(_ sender: NSMenuItem) {
+        guard let number = sender.representedObject as? NSNumber else { return }
+        applyDoubleBackDelay(number.doubleValue, persist: true)
+    }
+
     @objc private func quitAction() {
         NSApp.terminate(nil)
     }
@@ -182,6 +219,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         NSWorkspace.shared.open(url)
+    }
+
+    private func applyConfiguredDoubleBackDelay(persist: Bool) {
+        let configured = UserDefaults.standard.object(forKey: doubleBackDelayDefaultsKey) as? NSNumber
+        let seconds = configured?.doubleValue ?? defaultDoubleBackDelay
+        applyDoubleBackDelay(seconds, persist: persist)
+    }
+
+    private func applyDoubleBackDelay(_ seconds: TimeInterval, persist: Bool) {
+        remapper.updateDoubleBackWindow(seconds)
+
+        if persist {
+            UserDefaults.standard.set(seconds, forKey: doubleBackDelayDefaultsKey)
+        }
+
+        for (item, value) in doubleBackDelayMenuItems {
+            item.state = abs(value - seconds) < 0.001 ? .on : .off
+        }
     }
 }
 

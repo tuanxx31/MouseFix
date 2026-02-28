@@ -11,12 +11,23 @@ final class MouseSideButtonRemapper {
     private var lastDispatchTimeByButton: [Int64: CFAbsoluteTime] = [:]
     private var lastKeyboardMarkerByDevice: [UInt: (code: Int64, timestamp: CFAbsoluteTime)] = [:]
     private var lastKeyboardMarkerPruneTime: CFAbsoluteTime = 0
+    private var pendingBackAction: PendingBackAction?
+    private var pendingBackToken: UInt64 = 0
+    private var missionControlCooldownUntil: CFAbsoluteTime = 0
 
     private let dedupeInterval: CFTimeInterval = 0.08
     private let keyboardMarkerTimeout: CFTimeInterval = 0.25
     private let keyboardMarkerPruneInterval: CFTimeInterval = 2.0
+    private var doubleBackWindow: CFTimeInterval = 0.35
+    private let missionControlCooldown: CFTimeInterval = 0.4
 
     private(set) var isRunning = false
+
+    private struct PendingBackAction {
+        let source: EventSourceKind
+        let timestamp: CFAbsoluteTime
+        let token: UInt64
+    }
 
     private enum EventSourceKind {
         case cgEventTap
@@ -82,6 +93,14 @@ final class MouseSideButtonRemapper {
         return true
     }
 
+    // Runtime setting: update Back double-press window in seconds.
+    func updateDoubleBackWindow(_ seconds: TimeInterval) {
+        let clamped = min(max(seconds, 0.12), 1.0)
+        doubleBackWindow = clamped
+        cancelPendingBackAction()
+        MouseFixLogger.debug("Updated Back double-press delay to \(clamped)s")
+    }
+
     // Lifecycle cleanup: disable tap and detach from run loop.
     func stop() {
         guard let eventTap else { return }
@@ -100,6 +119,9 @@ final class MouseSideButtonRemapper {
         self.lastDispatchTimeByButton.removeAll()
         self.lastKeyboardMarkerByDevice.removeAll()
         self.lastKeyboardMarkerPruneTime = 0
+        self.pendingBackAction = nil
+        self.pendingBackToken = 0
+        self.missionControlCooldownUntil = 0
         self.isRunning = false
 
         MouseFixLogger.debug("Event tap stopped.")
@@ -140,7 +162,7 @@ final class MouseSideButtonRemapper {
 
             if buttonNumber == 4 || buttonNumber == 5 {
                 if type == .otherMouseDown {
-                    dispatchMappedShortcut(buttonNumber: buttonNumber, source: .cgEventTap)
+                    handleSideButtonPress(buttonNumber: buttonNumber, source: .cgEventTap, now: CFAbsoluteTimeGetCurrent())
                 }
                 // Returning nil blocks original side-button event from reaching apps.
                 return nil
@@ -166,14 +188,14 @@ final class MouseSideButtonRemapper {
         switch usagePage {
         case UInt32(kHIDPage_Button):
             guard usage >= 4 else { return }
-            dispatchMappedShortcut(buttonNumber: Int64(usage), source: .hidButton)
+            handleSideButtonPress(buttonNumber: Int64(usage), source: .hidButton, now: now)
 
         case 0x0C:
             switch usage {
             case 0x0224:
-                dispatchMappedShortcut(buttonNumber: 4, source: .hidConsumerBack)
+                handleSideButtonPress(buttonNumber: 4, source: .hidConsumerBack, now: now)
             case 0x0225:
-                dispatchMappedShortcut(buttonNumber: 5, source: .hidConsumerForward)
+                handleSideButtonPress(buttonNumber: 5, source: .hidConsumerForward, now: now)
             default:
                 MouseFixLogger.debug("Consumer HID usage=0x\(String(usage, radix: 16)), value=\(rawValue)")
             }
@@ -208,14 +230,123 @@ final class MouseSideButtonRemapper {
 
         if isUGREENKeyboardSideButtonEvent(deviceID: deviceID, usage: usage, now: now) {
             if usage == 0x50 {
-                dispatchMappedShortcut(buttonNumber: 4, source: .hidKeyboardLeftArrow)
+                handleSideButtonPress(buttonNumber: 4, source: .hidKeyboardLeftArrow, now: now)
             } else {
-                dispatchMappedShortcut(buttonNumber: 5, source: .hidKeyboardRightArrow)
+                handleSideButtonPress(buttonNumber: 5, source: .hidKeyboardRightArrow, now: now)
             }
             return
         }
 
         MouseFixLogger.debug("Keyboard HID usage from \(hidDeviceName(device)): usage=0x\(String(usage, radix: 16)), value=\(rawValue)")
+    }
+
+    private func handleSideButtonPress(buttonNumber: Int64, source: EventSourceKind, now: CFAbsoluteTime) {
+        guard buttonNumber == 4 || buttonNumber == 5 else {
+            MouseFixLogger.debug("Ignoring non-side button=\(buttonNumber) from \(source.debugLabel)")
+            return
+        }
+
+        if missionControlCooldownUntil > now {
+            MouseFixLogger.debug("Ignoring side button during Mission Control cooldown.")
+            return
+        }
+
+        // Forward stays immediate.
+        if buttonNumber == 5 {
+            flushPendingBackActionIfNeeded(force: true, now: now)
+            dispatchMappedShortcut(buttonNumber: 5, source: source)
+            return
+        }
+
+        // Back double-press inside window => Mission Control.
+        if let pending = pendingBackAction {
+            // Ignore duplicate callbacks from one physical click.
+            if (now - pending.timestamp) <= dedupeInterval {
+                MouseFixLogger.debug("Ignoring duplicate Back callback while waiting for double-press.")
+                return
+            }
+
+            if (now - pending.timestamp) <= doubleBackWindow {
+                cancelPendingBackAction()
+                missionControlCooldownUntil = now + missionControlCooldown
+                openMissionControl()
+                MouseFixLogger.debug("Detected double-press Back -> Mission Control.")
+                return
+            }
+
+            // Pending back timed out before this press, flush it then start a new one.
+            flushPendingBackActionIfNeeded(force: true, now: now)
+        }
+
+        pendingBackToken &+= 1
+        pendingBackAction = PendingBackAction(
+            source: source,
+            timestamp: now,
+            token: pendingBackToken
+        )
+        schedulePendingBackAction(token: pendingBackToken)
+    }
+
+    private func schedulePendingBackAction(token: UInt64) {
+        let delay = doubleBackWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.flushPendingBackActionIfNeeded(token: token, now: CFAbsoluteTimeGetCurrent())
+        }
+    }
+
+    private func flushPendingBackActionIfNeeded(token: UInt64? = nil, force: Bool = false, now: CFAbsoluteTime) {
+        guard let pending = pendingBackAction else { return }
+
+        if let token, pending.token != token {
+            return
+        }
+
+        if !force, (now - pending.timestamp) < doubleBackWindow {
+            return
+        }
+
+        pendingBackAction = nil
+        dispatchMappedShortcut(buttonNumber: 4, source: pending.source)
+    }
+
+    private func cancelPendingBackAction() {
+        pendingBackAction = nil
+    }
+
+    private func openMissionControl() {
+        let url = URL(fileURLWithPath: "/System/Applications/Mission Control.app")
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] _, error in
+            if let error {
+                MouseFixLogger.error("Failed to open Mission Control.app: \(error.localizedDescription)")
+                self?.sendMissionControlShortcutFallback()
+                return
+            }
+
+            MouseFixLogger.debug("Mission Control opened.")
+        }
+    }
+
+    private func sendMissionControlShortcutFallback() {
+        guard let source = resolveKeyboardEventSource() else {
+            MouseFixLogger.error("Fallback failed: cannot create keyboard event source for Ctrl+Up.")
+            return
+        }
+
+        let upArrow = CGKeyCode(kVK_UpArrow)
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: upArrow, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: upArrow, keyDown: false)
+        else {
+            MouseFixLogger.error("Fallback failed: cannot create Ctrl+Up events.")
+            return
+        }
+
+        keyDown.flags = .maskControl
+        keyUp.flags = .maskControl
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
     }
 
     private func dispatchMappedShortcut(buttonNumber: Int64, source: EventSourceKind) {
