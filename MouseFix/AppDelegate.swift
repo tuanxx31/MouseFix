@@ -108,12 +108,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.statusItem = statusItem
 
         if let button = statusItem.button {
-            let image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: "MouseFix")
-            if let image {
+            if let image = NSImage(named: "MenuBarIcon") {
                 image.isTemplate = true
                 button.image = image
             } else {
-                button.title = "MF"
+                let fallbackImage = NSImage(systemSymbolName: "computermouse.fill", accessibilityDescription: "MouseFix")
+                if let fallbackImage {
+                    fallbackImage.isTemplate = true
+                    button.image = fallbackImage
+                } else {
+                    button.title = "MF"
+                }
             }
             button.toolTip = "MouseFix"
         }
